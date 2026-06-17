@@ -34,6 +34,8 @@ interface DragItem {
   type: 'table' | 'new-table';
   id?: string;
   shape?: TableShape;
+  currentX?: number;
+  currentY?: number;
 }
 
 interface TableItemProps {
@@ -45,35 +47,19 @@ interface TableItemProps {
   onDelete: () => void;
 }
 
-const TableItem = ({ table, isSelected, isEditing, onSelect, onUpdate, onDelete }: TableItemProps) => {
+const TableItem = ({ table, isSelected, isEditing, onSelect, onUpdate, onDelete, canvasRef }: TableItemProps & { canvasRef: React.RefObject<HTMLDivElement> }) => {
   const ref = useRef<HTMLDivElement>(null);
 
   const [{ isDragging }, drag] = useDrag<DragItem, unknown, { isDragging: boolean }>(() => ({
     type: 'table',
-    item: { type: 'table', id: table.id },
+    item: { type: 'table', id: table.id, currentX: table.positionX, currentY: table.positionY },
     collect: (monitor) => ({
       isDragging: monitor.isDragging(),
     }),
     canDrag: isEditing,
-  }), [table.id, isEditing]);
+  }), [table.id, table.positionX, table.positionY, isEditing]);
 
-  const [, drop] = useDrop<DragItem>(() => ({
-    accept: ['table', 'new-table'],
-    drop: (item: DragItem, monitor) => {
-      if (item.type === 'table' && item.id === table.id) return;
-      const delta = monitor.getClientOffset();
-      if (delta) {
-        const rect = ref.current?.getBoundingClientRect();
-        if (rect) {
-          const x = Math.max(0, Math.min(800, delta.x - rect.left + table.positionX));
-          const y = Math.max(0, Math.min(500, delta.y - rect.top + table.positionY));
-          onUpdate({ positionX: x, positionY: y });
-        }
-      }
-    },
-  }), [table.id, table.positionX, table.positionY, onUpdate]);
-
-  drag(drop(ref));
+  drag(ref);
 
   const shapeClass = {
     square: 'rounded-lg',
@@ -122,34 +108,44 @@ const TableItem = ({ table, isSelected, isEditing, onSelect, onUpdate, onDelete 
   );
 };
 
-const NewTablePalette = ({ onAdd }: { onAdd: (shape: TableShape) => void }) => {
-  const [{ isDragging }, drag] = useDrag<DragItem, unknown, { isDragging: boolean }>(() => ({
-    type: 'new-table',
-    item: { type: 'new-table' },
-    collect: (monitor) => ({
-      isDragging: monitor.isDragging(),
-    }),
-  }), []);
-
+const NewTablePalette = ({ onAdd }: { onAdd: (shape: TableShape, x?: number, y?: number) => void }) => {
   const shapes: { shape: TableShape; label: string; icon: React.ElementType }[] = [
     { shape: 'square', label: '方桌', icon: Square },
     { shape: 'round', label: '圆桌', icon: Circle },
     { shape: 'rectangle', label: '长桌', icon: RectangleHorizontal },
   ];
 
+  const ShapeButton = ({ shape, label, icon: Icon }: { shape: TableShape; label: string; icon: React.ElementType }) => {
+    const ref = useRef<HTMLButtonElement>(null);
+    const [{ isDragging }, drag] = useDrag<DragItem, unknown, { isDragging: boolean }>(() => ({
+      type: 'new-table',
+      item: { type: 'new-table', shape },
+      collect: (monitor) => ({
+        isDragging: monitor.isDragging(),
+      }),
+    }), [shape]);
+
+    drag(ref);
+
+    return (
+      <Button
+        ref={ref}
+        key={shape}
+        variant="outline"
+        size="sm"
+        onClick={() => onAdd(shape)}
+        className={cn('flex items-center gap-2', isDragging && 'opacity-50')}
+      >
+        <Icon size={16} />
+        添加{label}
+      </Button>
+    );
+  };
+
   return (
     <div className="flex gap-2">
-      {shapes.map(({ shape, label, icon: Icon }) => (
-        <Button
-          key={shape}
-          variant="outline"
-          size="sm"
-          onClick={() => onAdd(shape)}
-          className="flex items-center gap-2"
-        >
-          <Icon size={16} />
-          添加{label}
-        </Button>
+      {shapes.map((s) => (
+        <ShapeButton key={s.shape} {...s} />
       ))}
     </div>
   );
@@ -184,18 +180,49 @@ export const FloorPlanEditor = () => {
   const [, drop] = useDrop<DragItem>(() => ({
     accept: ['table', 'new-table'],
     drop: (item: DragItem, monitor) => {
-      const delta = monitor.getClientOffset();
       const canvasRect = canvasRef.current?.getBoundingClientRect();
-      if (delta && canvasRect) {
-        const x = Math.max(0, Math.min(800, delta.x - canvasRect.left - 50));
-        const y = Math.max(0, Math.min(500, delta.y - canvasRect.top - 30));
+      if (!canvasRect) return;
 
-        if (item.type === 'new-table') {
-          handleAddTable('square', x, y);
+      if (item.type === 'table' && item.id) {
+        const delta = monitor.getDifferenceFromInitialOffset();
+        if (delta && item.currentX !== undefined && item.currentY !== undefined) {
+          const table = tables.find(t => t.id === item.id);
+          if (!table) return;
+
+          let newX = item.currentX + delta.x;
+          let newY = item.currentY + delta.y;
+
+          const canvasWidth = canvasRect.width;
+          const canvasHeight = 500;
+
+          newX = Math.max(0, Math.min(canvasWidth - table.width, newX));
+          newY = Math.max(0, Math.min(canvasHeight - table.height, newY));
+
+          updateTable(item.id, { positionX: Math.round(newX), positionY: Math.round(newY) });
+          if (selectedTable?.id === item.id) {
+            setSelectedTable(prev => prev ? { ...prev, positionX: Math.round(newX), positionY: Math.round(newY) } : null);
+          }
+        }
+      } else if (item.type === 'new-table') {
+        const clientOffset = monitor.getClientOffset();
+        if (clientOffset) {
+          const shape = item.shape || 'square';
+          const defaultWidth = shape === 'rectangle' ? 120 : 80;
+          const defaultHeight = shape === 'rectangle' ? 60 : 80;
+          let x = clientOffset.x - canvasRect.left - defaultWidth / 2;
+          let y = clientOffset.y - canvasRect.top - defaultHeight / 2;
+
+          const canvasWidth = canvasRect.width;
+          const canvasHeight = 500;
+
+          x = Math.max(0, Math.min(canvasWidth - defaultWidth, x));
+          y = Math.max(0, Math.min(canvasHeight - defaultHeight, y));
+
+          handleAddTable(shape, Math.round(x), Math.round(y));
         }
       }
     },
-  }), []);
+  }), [tables, selectedTable, updateTable]);
 
   drop(canvasRef);
 
@@ -247,8 +274,10 @@ export const FloorPlanEditor = () => {
   const handleSaveTable = () => {
     if (selectedTable) {
       updateTable(selectedTable.id, editForm);
+      const updatedTable = { ...selectedTable, ...editForm };
+      setSelectedTable(updatedTable);
       setShowTableModal(false);
-      setSelectedTable(null);
+      setTimeout(() => setSelectedTable(null), 300);
     }
   };
 
@@ -374,6 +403,7 @@ export const FloorPlanEditor = () => {
                       onSelect={() => handleSelectTable(table)}
                       onUpdate={(updates) => handleUpdateTable(table.id, updates)}
                       onDelete={() => handleDeleteTable(table.id)}
+                      canvasRef={canvasRef}
                     />
                   ))}
 

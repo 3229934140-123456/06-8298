@@ -73,11 +73,41 @@ export const AACheckout = () => {
     }
   }, [order]);
 
+  const itemPaymentInfo = useMemo(() => {
+    if (!order) return {};
+    const info: Record<string, { paidAmount: number; paidBy: string[]; remainingAmount: number; isFullyPaid: boolean }> = {};
+    
+    order.items.forEach(item => {
+      const itemTotal = item.price * item.quantity;
+      let paidAmount = 0;
+      const paidBy: string[] = [];
+      
+      order.payments.forEach(payment => {
+        if (payment.orderItemIds.includes(item.id)) {
+          const itemPayments = payment.orderItemIds.filter(id => id === item.id);
+          const paymentShare = (itemPayments.length / payment.orderItemIds.length) * payment.amount;
+          paidAmount += paymentShare;
+          if (!paidBy.includes(payment.payerName)) {
+            paidBy.push(payment.payerName);
+          }
+        }
+      });
+      
+      info[item.id] = {
+        paidAmount: Number(paidAmount.toFixed(2)),
+        paidBy,
+        remainingAmount: Number((itemTotal - paidAmount).toFixed(2)),
+        isFullyPaid: Number((itemTotal - paidAmount).toFixed(2)) <= 0.01,
+      };
+    });
+    
+    return info;
+  }, [order]);
+
   const unpurchasedItems = useMemo(() => {
     if (!order) return [];
-    const purchasedIds = new Set(order.payments.flatMap(p => p.orderItemIds));
-    return order.items.filter(item => !purchasedIds.has(item.id));
-  }, [order]);
+    return order.items.filter(item => !itemPaymentInfo[item.id]?.isFullyPaid);
+  }, [order, itemPaymentInfo]);
 
   const handleAddPayer = () => {
     if (!newPayerName.trim()) {
@@ -104,7 +134,33 @@ export const AACheckout = () => {
     setPayers(payers.filter(p => p.id !== payerId));
   };
 
+  const getItemRemainingAmount = (itemId: string): number => {
+    const info = itemPaymentInfo[itemId];
+    if (info?.isFullyPaid) return 0;
+    return info?.remainingAmount ?? 0;
+  };
+
+  const getItemPaidByOthers = (itemId: string, excludePayerId: string): string[] => {
+    const info = itemPaymentInfo[itemId];
+    const payersWhoSelected = payers.filter(p => 
+      p.id !== excludePayerId && p.selectedItemIds.includes(itemId)
+    ).map(p => p.name);
+    return [...(info?.paidBy || []), ...payersWhoSelected];
+  };
+
+  const isItemSelectedByOthers = (itemId: string, excludePayerId: string): boolean => {
+    return payers.some(p => p.id !== excludePayerId && p.selectedItemIds.includes(itemId));
+  };
+
   const handleToggleItem = (payerId: string, itemId: string) => {
+    const info = itemPaymentInfo[itemId];
+    if (info?.isFullyPaid) return;
+
+    if (isItemSelectedByOthers(itemId, payerId)) {
+      alert('这道菜已被其他人选中支付');
+      return;
+    }
+
     setPayers(payers.map(payer => {
       if (payer.id !== payerId) return payer;
       const isSelected = payer.selectedItemIds.includes(itemId);
@@ -113,30 +169,38 @@ export const AACheckout = () => {
         : [...payer.selectedItemIds, itemId];
 
       const newAmount = newSelectedIds.reduce((sum, id) => {
-        const item = unpurchasedItems.find(i => i.id === id);
-        return sum + (item ? item.price * item.quantity : 0);
+        return sum + getItemRemainingAmount(id);
       }, 0);
 
-      return { ...payer, selectedItemIds: newSelectedIds, amount: newAmount };
+      return { ...payer, selectedItemIds: newSelectedIds, amount: Number(newAmount.toFixed(2)) };
     }));
   };
 
   const handleSelectAll = (payerId: string) => {
-    const allItemIds = unpurchasedItems.map(i => i.id);
+    const availableItems = unpurchasedItems.filter(item => 
+      !itemPaymentInfo[item.id]?.isFullyPaid && !isItemSelectedByOthers(item.id, payerId)
+    );
+    const allItemIds = availableItems.map(i => i.id);
     setPayers(payers.map(payer => {
       if (payer.id !== payerId) return payer;
-      const newAmount = unpurchasedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-      return { ...payer, selectedItemIds: allItemIds, amount: newAmount };
+      const newAmount = availableItems.reduce((sum, item) => sum + getItemRemainingAmount(item.id), 0);
+      return { ...payer, selectedItemIds: allItemIds, amount: Number(newAmount.toFixed(2)) };
     }));
   };
 
   const handleSplitEvenly = () => {
-    const totalAmount = unpurchasedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-    const perPerson = totalAmount / payers.length;
+    const totalRemaining = unpurchasedItems.reduce((sum, item) => {
+      const info = itemPaymentInfo[item.id];
+      return sum + (info?.remainingAmount ?? item.price * item.quantity);
+    }, 0);
+    const perPerson = Number((totalRemaining / payers.length).toFixed(2));
     const allItemIds = unpurchasedItems.map(i => i.id);
 
     setPayers(payers.map((payer, index) => {
-      let amount = Number((perPerson + (index === 0 ? totalAmount - perPerson * payers.length : 0)).toFixed(2));
+      const isLast = index === payers.length - 1;
+      const amount = isLast 
+        ? Number((totalRemaining - perPerson * (payers.length - 1)).toFixed(2))
+        : perPerson;
       return {
         ...payer,
         selectedItemIds: allItemIds,
@@ -149,12 +213,17 @@ export const AACheckout = () => {
     const itemsCopy = [...unpurchasedItems];
     const newPayers = payers.map(payer => ({ ...payer, selectedItemIds: [], amount: 0 }));
 
-    itemsCopy.sort((a, b) => (b.price * b.quantity) - (a.price * a.quantity));
+    itemsCopy.sort((a, b) => {
+      const aRemaining = itemPaymentInfo[a.id]?.remainingAmount ?? a.price * a.quantity;
+      const bRemaining = itemPaymentInfo[b.id]?.remainingAmount ?? b.price * b.quantity;
+      return bRemaining - aRemaining;
+    });
 
     itemsCopy.forEach((item, index) => {
       const payerIndex = index % newPayers.length;
+      const remainingAmount = itemPaymentInfo[item.id]?.remainingAmount ?? item.price * item.quantity;
       newPayers[payerIndex].selectedItemIds.push(item.id);
-      newPayers[payerIndex].amount = Number((newPayers[payerIndex].amount + item.price * item.quantity).toFixed(2));
+      newPayers[payerIndex].amount = Number((newPayers[payerIndex].amount + remainingAmount).toFixed(2));
     });
 
     setPayers(newPayers);
@@ -165,13 +234,20 @@ export const AACheckout = () => {
   }, [payers]);
 
   const totalAmount = useMemo(() => {
-    return unpurchasedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  }, [unpurchasedItems]);
+    return unpurchasedItems.reduce((sum, item) => {
+      return sum + getItemRemainingAmount(item.id);
+    }, 0);
+  }, [unpurchasedItems, itemPaymentInfo]);
 
   const allItemsAssigned = useMemo(() => {
     const allSelectedIds = new Set(payers.flatMap(p => p.selectedItemIds));
     return unpurchasedItems.every(item => allSelectedIds.has(item.id));
   }, [payers, unpurchasedItems]);
+
+  const totalPaidSoFar = useMemo(() => {
+    if (!order) return 0;
+    return order.payments.reduce((sum, p) => sum + p.amount, 0);
+  }, [order]);
 
   const getItemPayers = (itemId: string) => {
     return payers.filter(p => p.selectedItemIds.includes(itemId));
@@ -201,7 +277,8 @@ export const AACheckout = () => {
         currentPayer.name
       );
 
-      setPayers(payers.filter(p => p.id !== currentPayer.id));
+      const remainingPayers = payers.filter(p => p.id !== currentPayer.id);
+      setPayers(remainingPayers);
 
       addNotification({
         type: 'payment',
@@ -213,9 +290,17 @@ export const AACheckout = () => {
       setShowPayModal(false);
       setCurrentPayer(null);
 
-      if (payers.length === 1) {
-        navigate(`/customer/order/${order.id}`);
-      }
+      loadOrders();
+
+      setTimeout(() => {
+        const updatedOrder = getOrderById(order.id);
+        if (updatedOrder) {
+          const totalPaid = updatedOrder.payments.reduce((sum, p) => sum + p.amount, 0);
+          if (totalPaid >= updatedOrder.totalAmount - 0.01) {
+            navigate(`/customer/order/${order.id}`);
+          }
+        }
+      }, 100);
     } catch (error) {
       alert('支付失败，请重试');
     } finally {
@@ -369,18 +454,40 @@ export const AACheckout = () => {
               const itemPayers = getItemPayers(item.id);
               const isAssigned = itemPayers.length > 0;
               const itemTotal = item.price * item.quantity;
+              const paymentInfo = itemPaymentInfo[item.id];
+              const remainingAmount = paymentInfo?.remainingAmount ?? itemTotal;
+              const paidAmount = paymentInfo?.paidAmount ?? 0;
+              const paidBy = paymentInfo?.paidBy ?? [];
+              const paymentProgress = itemTotal > 0 ? (paidAmount / itemTotal) * 100 : 0;
+              const isPartiallyPaid = paidAmount > 0 && remainingAmount > 0.01;
 
               return (
                 <div
                   key={item.id}
                   className={cn(
                     'p-4 rounded-xl border transition-all',
-                    isAssigned ? 'bg-white border-gray-200' : 'bg-amber-50 border-amber-200'
+                    isPartiallyPaid 
+                      ? 'bg-blue-50 border-blue-200' 
+                      : isAssigned 
+                        ? 'bg-white border-gray-200' 
+                        : 'bg-amber-50 border-amber-200'
                   )}
                 >
                   <div className="flex items-start justify-between mb-3">
-                    <div>
-                      <h4 className="font-semibold text-gray-900">{item.dishName}</h4>
+                    <div className="flex-1">
+                      <div className="flex items-center gap-2">
+                        <h4 className="font-semibold text-gray-900">{item.dishName}</h4>
+                        {isPartiallyPaid && (
+                          <Badge variant="outline" size="sm" className="text-blue-600 border-blue-300">
+                            部分已付
+                          </Badge>
+                        )}
+                        {paidBy.length > 0 && (
+                          <Badge variant="success" size="sm">
+                            已付 {formatCurrency(paidAmount)}
+                          </Badge>
+                        )}
+                      </div>
                       <div className="flex gap-1 mt-1">
                         {item.selectedSpecs.map((spec, idx) => (
                           <span key={idx} className="text-xs text-gray-500 bg-gray-200 px-2 py-0.5 rounded">
@@ -391,29 +498,62 @@ export const AACheckout = () => {
                       {item.remark && (
                         <p className="text-xs text-gray-400 mt-1">备注：{item.remark}</p>
                       )}
+                      {paidBy.length > 0 && (
+                        <div className="flex items-center gap-1 mt-2 text-xs text-gray-500">
+                          <span>已付款人：</span>
+                          {paidBy.map((name, idx) => (
+                            <span key={idx} className="px-1.5 py-0.5 rounded bg-green-100 text-green-700 font-medium">
+                              {name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                    <div className="text-right">
-                      <p className="font-bold text-gray-900">{formatCurrency(itemTotal)}</p>
-                      <p className="text-sm text-gray-500">×{item.quantity}</p>
+                    <div className="text-right ml-4">
+                      <p className="font-bold text-gray-900">{formatCurrency(remainingAmount)}</p>
+                      <p className="text-xs text-gray-500">
+                        {paidAmount > 0 ? `待付 (原价 ${formatCurrency(itemTotal)})` : `×${item.quantity} · ${formatCurrency(itemTotal)}`}
+                      </p>
                     </div>
                   </div>
+
+                  {paidAmount > 0 && (
+                    <div className="mb-3">
+                      <div className="flex items-center justify-between text-xs text-gray-500 mb-1">
+                        <span>支付进度</span>
+                        <span>{paymentProgress.toFixed(0)}%</span>
+                      </div>
+                      <div className="h-2 bg-gray-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-green-500 to-green-600 rounded-full transition-all"
+                          style={{ width: `${paymentProgress}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap gap-2">
                     {payers.map(payer => {
                       const isSelected = payer.selectedItemIds.includes(item.id);
+                      const isSelectedByOther = isItemSelectedByOthers(item.id, payer.id);
+                      const isDisabled = isSelectedByOther || remainingAmount <= 0.01;
                       return (
                         <button
                           key={payer.id}
                           className={cn(
                             'px-3 py-1.5 rounded-lg border-2 text-sm font-medium transition-all flex items-center gap-1.5',
-                            isSelected
-                              ? `${payer.color} text-white border-transparent`
-                              : 'bg-white text-gray-600 border-gray-200 hover:border-gray-300'
+                            isDisabled && !isSelected
+                              ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
+                              : isSelected
+                                ? `${payer.color} text-white border-transparent`
+                                : 'bg-white text-gray-600 border-gray-200 hover:border-gray-300'
                           )}
-                          onClick={() => handleToggleItem(payer.id, item.id)}
+                          onClick={() => !isDisabled && handleToggleItem(payer.id, item.id)}
+                          disabled={isDisabled && !isSelected}
                         >
                           {isSelected && <Check size={14} />}
                           {payer.name}
+                          {isSelectedByOther && !isSelected && <span className="text-xs">(已被选)</span>}
                         </button>
                       );
                     })}
@@ -422,7 +562,7 @@ export const AACheckout = () => {
                   {isAssigned && (
                     <div className="mt-3 pt-3 border-t border-gray-100">
                       <div className="flex items-center gap-2 text-xs text-gray-500">
-                        <span>已分配给：</span>
+                        <span>分配给：</span>
                         {itemPayers.map(p => (
                           <span key={p.id} className={cn('px-2 py-0.5 rounded text-white', p.color)}>
                             {p.name}

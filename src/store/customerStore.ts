@@ -251,23 +251,25 @@ export const useCustomerStore = create<CustomerStore>((set, get) => ({
       if (order.id !== orderId) return order;
       const newPayments = [...order.payments, payment];
       const totalPaid = newPayments.reduce((sum, p) => sum + p.amount, 0);
+      const isFullyPaid = totalPaid >= order.totalAmount - 0.01;
       return {
         ...order,
         payments: newPayments,
-        status: totalPaid >= order.totalAmount ? 'completed' : order.status,
+        status: isFullyPaid ? 'completed' : order.status,
         updatedAt: new Date().toISOString(),
       };
     });
     storage.set(storage.keys.ORDERS, orders);
 
+    const updatedOrder = orders.find(o => o.id === orderId);
     set(state => ({
       orders: state.orders.map(order =>
         order.id === orderId
-          ? { ...order, payments: [...order.payments, payment] }
+          ? updatedOrder || { ...order, payments: [...order.payments, payment] }
           : order
       ),
       currentOrder: state.currentOrder?.id === orderId
-        ? { ...state.currentOrder, payments: [...state.currentOrder.payments, payment] }
+        ? updatedOrder || { ...state.currentOrder, payments: [...state.currentOrder.payments, payment] }
         : state.currentOrder,
     }));
 
